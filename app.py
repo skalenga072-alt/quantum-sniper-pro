@@ -1,5 +1,5 @@
 """Single-process authenticated mobile PAPER trading service."""
-import asyncio, base64, hmac, json, os, random, threading, time, inspect, traceback
+import asyncio, base64, hmac, json, os, random, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -8,79 +8,138 @@ from engine import Engine
 ROOT=Path(__file__).resolve().parent
 MAX_AGE=5
 
-# Diagnostics never include tokens, account details, exception values, or HTTP bodies.
-SAFE_KEYS = frozenset(('region','regions','id','_id','state','connectionStatus','accountId',
-    'type','name','symbol','bid','ask','time','brokerTime','accessToken','accessRules',
-    'applications','roles','resources','domain','hostname','url','token','instances',
-    'instanceIndex','replicas','accountReplicas','version','status','code','message',
-    'login','server','platform','reliability','magic','metastatsApiEnabled'))
+import inspect, traceback, math, re
+from urllib.parse import quote
+from urllib.request import Request, build_opener, HTTPRedirectHandler
+from urllib.error import HTTPError
 
-def diagnostic(exc):
-    detail=type(exc).__name__
-    if isinstance(exc,KeyError) and exc.args:
-        key=exc.args[0]
-        detail+='; missing field: '+(key if isinstance(key,str) and key in SAFE_KEYS else '[unlisted field]')
-    if isinstance(exc,ModuleNotFoundError) and exc.name and all(c.isalnum() or c in '._' for c in exc.name):
-        detail+=': '+exc.name
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self,*args,**kwargs): return None
+
+def status(engine,label,source=None):
+    with engine.lock:
+        engine.feed=label
+        if source is not None: engine.source=source
+    print('MetaApi: '+label,flush=True)
+
+def error_detail(exc):
+    info=type(exc).__name__
+    if isinstance(exc,HTTPError): info+=' HTTP '+str(exc.code)
     trace=' > '.join(f'{Path(f.filename).name}:{f.lineno}:{f.name}' for f in traceback.extract_tb(exc.__traceback__))
-    return detail,trace
+    return info+' | '+trace
 
-def stage(engine, label):
-    with engine.lock: engine.connection_stage=label
-    print('MetaApi stage: '+label,flush=True)
+def read_price(token,account_id,symbol,region):
+    if not isinstance(region,str) or not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,39}',region):
+        raise ValueError('Invalid region')
+    url=(f'https://mt-client-api-v1.{region}.agiliumtrade.ai/users/current/accounts/'
+         +quote(account_id,safe='')+'/symbols/'+quote(symbol,safe='')+'/current-price')
+    request=Request(url,headers={'Accept':'application/json','auth-token':token})
+    with build_opener(NoRedirect()).open(request,timeout=10) as response:
+        return json.loads(response.read(65536))
 
-async def feed(engine, token, account_id, symbol):
-    stage(engine,'SDK import')
+def ingest(engine,price,symbol,last_stamp,monitor=False):
+    try:
+        if price.get('symbol')!=symbol: return last_stamp,'wrong symbol'
+        stamp=price.get('time')
+        if isinstance(stamp,str): stamp=datetime.fromisoformat(stamp.replace('Z','+00:00'))
+        if not isinstance(stamp,datetime) or stamp.tzinfo is None: return last_stamp,'invalid quote time'
+        stamp=stamp.timestamp(); age=time.time()-stamp
+        bid,ask=float(price['bid']),float(price['ask'])
+        if not (math.isfinite(bid) and math.isfinite(ask) and 0<bid<=ask): return last_stamp,'invalid price'
+        if age>MAX_AGE or age < -2: return last_stamp,'stale quote (market may be closed)'
+        if last_stamp is not None and stamp<=last_stamp: return last_stamp,'no new quote'
+        with engine.lock:
+            if monitor and engine.mode=='running': engine.mode='paused'
+            engine.tick(bid,ask,time.monotonic()-max(0,age))
+            engine.feed='REST monitoring · quote received' if monitor else 'Streaming · quote received'
+        return stamp,'fresh quote'
+    except (ValueError,KeyError,TypeError,OverflowError,AttributeError): return last_stamp,'invalid quote'
+
+async def rest_feed(engine,token,account_id,symbol,region):
+    status(engine,'Streaming unavailable; REST monitoring only','METAAPI REST MONITOR')
+    deadline=time.monotonic()+300
+    last_stamp=None; last_result=None
+    while time.monotonic()<deadline:
+        delay=5
+        try:
+            price=await asyncio.to_thread(read_price,token,account_id,symbol,region)
+            last_stamp,result=ingest(engine,price,symbol,last_stamp,monitor=True)
+            if result!=last_result:
+                status(engine,'REST reachable · '+result+' · monitoring only')
+                last_result=result
+        except HTTPError as exc:
+            if exc.code==429:
+                delay=60
+                try:
+                    data=json.loads(exc.read(65536))
+                    retry=data.get('metadata',{}).get('recommendedRetryTime')
+                    if retry:
+                        interval=datetime.fromisoformat(retry.replace('Z','+00:00')).timestamp()-time.time()
+                        delay=max(60,interval)
+                except (ValueError,TypeError,AttributeError,OverflowError): pass
+                status(engine,'REST rate limited; monitoring paused until retry')
+            elif exc.code in (401,403,404):
+                status(engine,'REST HTTP '+str(exc.code)+'; check account, token permissions or symbol')
+                raise
+            else:
+                delay=30
+                status(engine,'REST HTTP '+str(exc.code)+'; retrying')
+        except Exception as exc:
+            delay=30
+            status(engine,'REST request failed: '+type(exc).__name__+'; retrying')
+        # Honor the retry delay even if the streaming-retry window has elapsed.
+        await asyncio.sleep(delay)
+
+async def feed(engine,token,account_id,symbol):
     from metaapi_cloud_sdk import MetaApi, SynchronizationListener
+    latest=None; ready=False; region=None; fallback=False
     class Listener(SynchronizationListener):
-        async def on_symbol_price_updated(self, instance_index, price):
-            if price.get('symbol')!=symbol: return
-            stamp=price.get('time')
-            try:
-                if isinstance(stamp,str): stamp=datetime.fromisoformat(stamp.replace('Z','+00:00'))
-                if not isinstance(stamp,datetime) or abs(time.time()-stamp.timestamp())>MAX_AGE: return
-                engine.tick(float(price['bid']),float(price['ask']))
-            except (ValueError,KeyError,TypeError): return
-    stage(engine,'SDK initialization')
+        async def on_symbol_price_updated(self,instance_index,price):
+            nonlocal latest
+            if ready:
+                latest,_=ingest(engine,price,symbol,latest)
+    with engine.lock:
+        engine.mode='paused' if engine.positions else 'stopped'
+        engine.source='METAAPI CONNECTING'
+        if not engine.positions: engine.quote=None; engine.ticks.clear()
+    status(engine,'SDK initialization')
     api=MetaApi(token); connection=None
     try:
-        stage(engine,'Account lookup')
+        status(engine,'Account lookup')
         account=await api.metatrader_account_api.get_account(account_id)
-        stage(engine,'Account state check')
         if account.state!='DEPLOYED':
-            with engine.lock: engine.feed='MetaApi account not deployed; deploy it in MetaApi dashboard'
-            await asyncio.sleep(25)
+            status(engine,'MetaApi account not deployed')
             return
-        with engine.lock: engine.feed='Waiting for MetaApi broker connection'
-        stage(engine,'Wait for broker connection')
+        status(engine,'Waiting for broker connection')
         await account.wait_connected()
-        with engine.lock: engine.feed='Broker connected; synchronizing market data'
-        stage(engine,'Create streaming connection')
-        connection=account.get_streaming_connection()
-        stage(engine,'Register quote listener')
-        connection.add_synchronization_listener(Listener())
-        stage(engine,'Streaming connect')
-        await connection.connect()
-        stage(engine,'Streaming synchronization')
-        await connection.wait_synchronized()
-        stage(engine,'Subscribe to quotes')
-        await connection.subscribe_to_market_data(symbol,[{'type':'quotes'}])
-        with engine.lock: engine.feed='Subscribed to '+symbol+'; waiting for fresh quotes'
-        stage(engine,'Quote subscription ready')
-        while True: await asyncio.sleep(1)
+        region=account.region
+        status(engine,'Creating streaming connection')
+        try:
+            connection=account.get_streaming_connection()
+            connection.add_synchronization_listener(Listener())
+            await connection.connect()
+            await connection.wait_synchronized()
+            await connection.subscribe_to_market_data(symbol,[{'type':'quotes'}])
+            status(engine,'Streaming subscribed; waiting for fresh quotes','METAAPI PAPER')
+            ready=True
+            while True: await asyncio.sleep(1)
+        except Exception as exc:
+            ready=False
+            with engine.lock:
+                engine.mode='paused'
+                engine.source='METAAPI CONNECTING'
+            status(engine,'Streaming failed: '+error_detail(exc))
+            fallback=True
     finally:
-        # Cleanup must not hide the initial error.
         if connection:
             try: await connection.close()
-            except Exception as exc:
-                detail,trace=diagnostic(exc)
-                print('MetaApi cleanup (connection): '+detail+' | '+trace,flush=True)
+            except Exception as exc: print('MetaApi cleanup: '+error_detail(exc),flush=True)
         try:
             result=api.close()
             if inspect.isawaitable(result): await result
-        except Exception as exc:
-            detail,trace=diagnostic(exc)
-            print('MetaApi cleanup (SDK): '+detail+' | '+trace,flush=True)
+        except Exception as exc: print('MetaApi SDK cleanup: '+error_detail(exc),flush=True)
+    if fallback:
+        await rest_feed(engine,token,account_id,symbol,region)
 
 def live_worker(engine,token,account_id,symbol):
     while True:
@@ -88,11 +147,10 @@ def live_worker(engine,token,account_id,symbol):
         except Exception as exc:
             with engine.lock:
                 engine.mode='paused'
-                detail,trace=diagnostic(exc)
-                location=getattr(engine,'connection_stage','Unknown stage')
-                engine.feed='Connection interrupted at '+location+' ('+detail+'); retrying'
-                print('MetaApi connection: '+location+' | '+detail+' | '+trace,flush=True)
+                engine.source='METAAPI CONNECTING'
+                engine.feed='Connection interrupted ('+type(exc).__name__+'); retrying'
                 engine.event('Feed interruption; new entries paused.')
+            print('MetaApi connection: '+error_detail(exc),flush=True)
         time.sleep(20)
 
 def watchdog(engine):
@@ -152,7 +210,11 @@ def main():
                 n=int(self.headers.get('Content-Length','0'))
                 if not 0<n<=4096: raise ValueError('Invalid request length')
                 obj=json.loads(self.rfile.read(n))
-                if self.path=='/command': engine.command(obj['action'])
+                if self.path=='/command':
+                    with engine.lock:
+                        if obj['action']=='start' and engine.source not in ('SYNTHETIC','METAAPI PAPER'):
+                            raise ValueError('Start unavailable until streaming is ready; REST is monitoring only')
+                        engine.command(obj['action'])
                 elif self.path=='/settings': engine.configure(obj)
                 else: self.send(404,{'error':'Not found'}); return
                 self.send(200,engine.state())
