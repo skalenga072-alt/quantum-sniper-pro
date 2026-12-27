@@ -1,14 +1,16 @@
-"""Single-process authenticated mobile PAPER trading service."""
+"""Authenticated dashboard: paper execution and live broker monitoring."""
 import asyncio, base64, hmac, json, os, random, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
-from datetime import datetime
+from datetime import datetime, timezone
 from engine import Engine
 ROOT=Path(__file__).resolve().parent
 MAX_AGE=5
+VERSION="4.4"
 
 import inspect, traceback, math, re
+from importlib.metadata import version, PackageNotFoundError
 from urllib.parse import quote
 from urllib.request import Request, build_opener, HTTPRedirectHandler
 from urllib.error import HTTPError
@@ -22,19 +24,24 @@ def status(engine,label,source=None):
         if source is not None: engine.source=source
     print('MetaApi: '+label,flush=True)
 
+def sdk_version():
+    try: return version('metaapi-cloud-sdk')
+    except PackageNotFoundError: return 'not installed'
+
 def error_detail(exc):
     info=type(exc).__name__
     if isinstance(exc,HTTPError): info+=' HTTP '+str(exc.code)
     trace=' > '.join(f'{Path(f.filename).name}:{f.lineno}:{f.name}' for f in traceback.extract_tb(exc.__traceback__))
     return info+' | '+trace
 
-def read_endpoint(token,account_id,region,tail):
+def read_endpoint(token,account_id,region,tail,market_history=False):
     if not isinstance(region,str) or not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,39}',region):
         raise ValueError('Invalid region')
-    url=(f'https://mt-client-api-v1.{region}.agiliumtrade.ai/users/current/accounts/'
+    host='mt-market-data-client-api-v1' if market_history else 'mt-client-api-v1'
+    url=(f'https://{host}.{region}.agiliumtrade.ai/users/current/accounts/'
          +quote(account_id,safe='')+tail)
     request=Request(url,headers={'Accept':'application/json','auth-token':token})
-    with build_opener(NoRedirect()).open(request,timeout=10) as response:
+    with build_opener(NoRedirect()).open(request,timeout=25 if market_history else 10) as response:
         return json.loads(response.read(1048576))
 
 def read_market(token,account_id,region,tail):
@@ -65,6 +72,7 @@ def select_symbol(engine,symbol):
         engine.feed='Switching to '+symbol; engine.signal='WAIT'
         engine.score=0.; engine.edge=0.; engine.reason='Waiting for selected instrument'
         engine.preflight=None; engine.preflight_status='Refresh broker details for selected symbol'
+        engine.chart_data=None;engine.chart_status='Waiting for broker candles'
         engine.event('Selected '+symbol+'; paper statistics remain for gold only.')
 
 def safe_number(value):
@@ -163,13 +171,90 @@ def save_live_plan(engine,data):
         engine.plan_currency=info['currency']
         engine.event('Live test plan saved for review; no real orders enabled')
 
+CHART_TF={'1m':60,'5m':300,'15m':900,'1h':3600}
+def utc_stamp(value):
+    try:
+        d=datetime.fromisoformat(value.replace('Z','+00:00'))
+        return d.timestamp() if d.tzinfo else None
+    except (ValueError,AttributeError,TypeError,OverflowError): return None
+
+def parse_candles(rows,symbol,tf):
+    if not isinstance(rows,list): raise ValueError('Unexpected candle data')
+    candles={}
+    for r in rows:
+        if not isinstance(r,dict) or r.get('symbol')!=symbol or r.get('timeframe')!=tf: continue
+        t=utc_stamp(r.get('time')); o,h,l,c=[safe_number(r.get(k)) for k in ('open','high','low','close')]
+        if t is None or None in (o,h,l,c) or not (0<l<=min(o,c)<=max(o,c)<=h): continue
+        candles[t]={'t':t,'o':o,'h':h,'l':l,'c':c}
+    return [candles[t] for t in sorted(candles)][-120:]
+
+def read_chart(token,account,region,symbol,tf):
+    tail='/historical-market-data/symbols/'+quote(symbol,safe='')+'/timeframes/'+tf+'/candles?limit=120'
+    data=read_endpoint(token,account,region,tail,market_history=True)
+    candles=parse_candles(data,symbol,tf)
+    deals=None
+    if candles:
+        start=datetime.fromtimestamp(candles[0]['t'],timezone.utc).isoformat(timespec='milliseconds').replace('+00:00','Z')
+        end=datetime.now(timezone.utc).isoformat(timespec='milliseconds').replace('+00:00','Z')
+        try:
+            rows=read_endpoint(token,account,region,'/history-deals/time/'+quote(start,safe=':')+'/'+quote(end,safe=':')+'?limit=1000')
+            if isinstance(rows,list):
+                deals=[]
+                for r in rows:
+                    if not isinstance(r,dict) or r.get('symbol')!=symbol: continue
+                    side={'DEAL_TYPE_BUY':'BUY','DEAL_TYPE_SELL':'SELL'}.get(r.get('type'))
+                    event={'DEAL_ENTRY_IN':'Entry','DEAL_ENTRY_OUT':'Exit','DEAL_ENTRY_OUT_BY':'Exit','DEAL_ENTRY_INOUT':'Reversal'}.get(r.get('entryType'),'Deal')
+                    t=utc_stamp(r.get('time')); px=safe_number(r.get('price'))
+                    if side and t is not None and px is not None and px>0:
+                        deals.append({'t':t,'price':px,'side':side,'event':event})
+                deals=sorted(deals,key=lambda r:r['t'])[-1000:]
+        except Exception: pass
+    return {'symbol':symbol,'tf':tf,'candles':candles,'deals':deals,'checked_at':time.time()}
+
+def chart_worker(engine,token,account):
+    while True:
+        time.sleep(2)
+        with engine.lock:
+            key=(engine.symbol,engine.chart_tf)
+            # Request only confirmed symbols. Do not download data in a tight loop.
+            if not engine.region or engine.symbol not in engine.broker_symbols or time.monotonic()<engine.chart_next:
+                continue
+            region=engine.region
+            engine.chart_next=time.monotonic()+60
+            engine.chart_status='Loading broker candles'
+        try:
+            data=read_chart(token,account,region,*key)
+            with engine.lock:
+                if key==(engine.symbol,engine.chart_tf):
+                    engine.chart_data=data
+                    engine.chart_status='Broker candles received' if data['candles'] else 'No candle data returned for this symbol'
+        except Exception as exc:
+            with engine.lock:
+                if key==(engine.symbol,engine.chart_tf):
+                    engine.chart_status='Historical data unavailable: '+type(exc).__name__+((' HTTP '+str(exc.code)) if isinstance(exc,HTTPError) else '')
+                engine.chart_next=max(engine.chart_next,time.monotonic()+120)
+
+def paper_chart_markers(engine):
+    if engine.symbol!=engine.paper_symbol: return []
+    out=[]
+    for p in list(engine.history)+list(engine.positions):
+        if 'entry_time' not in p: continue
+        side=p['side'].upper()
+        out.append({'t':p['entry_time'],'price':p['entry'],'side':side,'event':'Entry'})
+        if 'exit_time' in p:
+            out.append({'t':p['exit_time'],'price':p['exit_price'],'side':'SELL' if side=='BUY' else 'BUY','event':'Exit'})
+    return out[-600:]
+
 def state_snapshot(engine):
     with engine.lock:
         result=engine.state()
         result['broker_symbols']=engine.broker_symbols
         result['catalog_status']=engine.catalog_status
         result['paper_symbol']=engine.paper_symbol
-        result.update(trading_mode=engine.trading_mode,preflight=engine.preflight if engine.preflight and engine.preflight['spec']['symbol']==engine.symbol else None,preflight_status=engine.preflight_status,preflight_busy=engine.preflight_busy,live_plan=engine.live_plan,plan_currency=engine.plan_currency,live_execution_enabled=False)
+        chart=getattr(engine,'chart_data',None)
+        if chart and (chart['symbol'],chart['tf'])!=(engine.symbol,engine.chart_tf): chart=None
+        result.update(chart=chart,chart_tf=engine.chart_tf,chart_status=engine.chart_status,paper_markers=paper_chart_markers(engine))
+        result.update(version=VERSION,sdk_version=sdk_version(),stream_stage=getattr(engine,'stream_stage','Not started'),stream_error=getattr(engine,'stream_error',None),retry_available=bool(engine.source=='METAAPI REST MONITOR' and not engine.positions and not engine.emergency and engine.mode!='running' and time.monotonic()-getattr(engine,'last_retry',-1e9)>=60 and time.monotonic()>=getattr(engine,'rest_hold_until',0)),trading_mode=engine.trading_mode,preflight=engine.preflight if engine.preflight and engine.preflight['spec']['symbol']==engine.symbol else None,preflight_status=engine.preflight_status,preflight_busy=engine.preflight_busy,live_plan=engine.live_plan,plan_currency=engine.plan_currency,live_execution_enabled=False)
         return result
 
 def ingest(engine,price,symbol,last_stamp,monitor=False,revision=None):
@@ -215,6 +300,7 @@ async def rest_feed(engine,token,account_id,symbol,region,revision):
                         interval=datetime.fromisoformat(retry.replace('Z','+00:00')).timestamp()-time.time()
                         delay=max(60,interval)
                 except (ValueError,TypeError,AttributeError,OverflowError): pass
+                with engine.lock: engine.rest_hold_until=time.monotonic()+delay
                 status(engine,'REST rate limited; monitoring paused until retry')
             elif exc.code in (401,403,404):
                 status(engine,'REST HTTP '+str(exc.code)+'; check account, token permissions or symbol')
@@ -233,6 +319,25 @@ async def rest_feed(engine,token,account_id,symbol,region,revision):
                 if not active(engine,symbol,revision): return
                 await asyncio.sleep(.5)
 
+def retry_streaming(engine):
+    with engine.lock:
+        if engine.source!='METAAPI REST MONITOR':
+            raise ValueError('Manual retry is available during REST monitoring')
+        if engine.positions or engine.emergency or engine.mode=='running':
+            raise ValueError('Stop the paper bot and close its positions first')
+        if time.monotonic()-getattr(engine,'last_retry',-1e9)<60:
+            raise ValueError('Wait 60 seconds before retrying')
+        if time.monotonic()<getattr(engine,'rest_hold_until',0):
+            raise ValueError('API rate limited; wait for the automatic retry')
+        engine.last_retry=time.monotonic()
+        engine.revision+=1
+        engine.stream_stage='Retry requested'
+        engine.stream_error=None
+        engine.quote=None;engine.ticks.clear()
+        engine.feed='Streaming retry requested'
+        engine.source='METAAPI CONNECTING'
+        engine.event('Manual market-stream reconnect requested.')
+
 async def feed(engine,token,account_id,symbol,revision):
     from metaapi_cloud_sdk import MetaApi, SynchronizationListener
     latest=None; ready=False; region=None; fallback=False
@@ -244,8 +349,9 @@ async def feed(engine,token,account_id,symbol,revision):
     with engine.lock:
         engine.mode='paused' if engine.positions else 'stopped'
         engine.source='METAAPI CONNECTING'
+        engine.stream_stage='Initializing SDK';engine.stream_error=None
         if not engine.positions: engine.quote=None; engine.ticks.clear()
-    status(engine,'SDK initialization')
+    status(engine,'SDK initialization · version '+sdk_version())
     api=MetaApi(token); connection=None
     try:
         status(engine,'Account lookup')
@@ -271,22 +377,29 @@ async def feed(engine,token,account_id,symbol,revision):
             print('MetaApi directory: '+error_detail(exc),flush=True)
         if not active(engine,symbol,revision): return
         status(engine,'Creating streaming connection')
+        engine.stream_stage='Create connection'
         try:
             connection=account.get_streaming_connection()
+            # Follow the SDK's documented connection → synchronization → subscription sequence.
+            engine.stream_stage='Connect'
+            await asyncio.wait_for(connection.connect(),timeout=60)
+            engine.stream_stage='Synchronize'
+            await asyncio.wait_for(connection.wait_synchronized({'timeoutInSeconds':120}),timeout=130)
+            engine.stream_stage='Subscribe'
             connection.add_synchronization_listener(Listener())
-            await connection.connect()
-            await connection.wait_synchronized()
-            await connection.subscribe_to_market_data(symbol,[{'type':'quotes'}])
+            await asyncio.wait_for(connection.subscribe_to_market_data(symbol,[{'type':'quotes'}]),timeout=45)
             if not active(engine,symbol,revision): return
             status(engine,'Streaming subscribed; waiting for fresh quotes','METAAPI PAPER' if symbol==engine.paper_symbol else 'METAAPI STREAM MONITOR')
             ready=True
+            engine.stream_stage='Subscribed'
             while active(engine,symbol,revision): await asyncio.sleep(.5)
         except Exception as exc:
             ready=False
             with engine.lock:
                 engine.mode='paused'
                 engine.source='METAAPI CONNECTING'
-            status(engine,'Streaming failed: '+error_detail(exc))
+                engine.stream_error=error_detail(exc)
+            status(engine,'Streaming failed at '+engine.stream_stage+' · SDK '+sdk_version()+' · '+error_detail(exc))
             fallback=True
     finally:
         if connection:
@@ -350,9 +463,13 @@ def main():
     engine.revision=0; engine.broker_symbols=[]; engine.catalog_status='Awaiting broker directory'; engine.catalog_updated=-1e12
     engine.trading_mode='paper'; engine.region=None; engine.account_identity={}; engine.preflight=None; engine.preflight_status='Not checked'; engine.preflight_busy=False; engine.plan_currency=None
     engine.live_plan={'lot':.01,'loss_limit':None,'max_positions':1}
+    engine.chart_tf='1m';engine.chart_data=None;engine.chart_status='Waiting for broker candles';engine.chart_next=0
     threading.Thread(target=test_feed if synthetic else live_worker,args=(engine,) if synthetic else (engine,token,account,symbol),daemon=True).start()
     threading.Thread(target=watchdog,args=(engine,),daemon=True).start()
-    if not synthetic: threading.Thread(target=account_monitor,args=(engine,token,account),daemon=True).start()
+    if not synthetic:
+        threading.Thread(target=account_monitor,args=(engine,token,account),daemon=True).start()
+        threading.Thread(target=chart_worker,args=(engine,token,account),daemon=True).start()
+    else: engine.chart_status='Synthetic test: tick view only'
     expected=('Basic '+base64.b64encode(('owner:'+password).encode()).decode()).encode()
     static={'/manifest.json':('manifest.json','application/manifest+json'),'/sw.js':('sw.js','text/javascript'),'/icon-192.png':('icon-192.png','image/png'),'/icon-512.png':('icon-512.png','image/png')}
     class Handler(BaseHTTPRequestHandler):
@@ -369,7 +486,7 @@ def main():
             self.send(401,{'error':'Sign in as owner.'},challenge=True); return False
         def do_GET(self):
             path=urlsplit(self.path).path
-            if path=='/health': self.send(200,{'ok':True}); return
+            if path=='/health': self.send(200,{'ok':True,'version':VERSION}); return
             if path in static:
                 name,kind=static[path]; self.send(200,(ROOT/name).read_bytes(),kind); return
             if not self.authorized(): return
@@ -403,6 +520,15 @@ def main():
                     set_trading_mode(engine,obj['mode'])
                     if obj['mode']=='live_setup' and not synthetic and engine.region and not engine.preflight_busy:
                         schedule_preflight(engine,token,account)
+                elif self.path=='/chart-tf':
+                    tf=obj.get('timeframe')
+                    if tf not in CHART_TF: raise ValueError('Unsupported timeframe')
+                    with engine.lock:
+                        if tf!=engine.chart_tf:
+                            engine.chart_tf=tf;engine.chart_data=None;engine.chart_status='Waiting for '+tf+' broker candles (refresh interval up to 60 seconds)'
+                elif self.path=='/retry-stream':
+                    if synthetic: raise ValueError('Synthetic mode does not use a broker connection')
+                    retry_streaming(engine)
                 elif self.path=='/preflight':
                     if engine.trading_mode!='live_setup': raise ValueError('Select Live setup first')
                     if synthetic: raise ValueError('Broker checks unavailable in synthetic mode')
@@ -412,6 +538,6 @@ def main():
                 self.send(200,state_snapshot(engine))
             except (ValueError,KeyError,TypeError) as exc: self.send(400,{'error':str(exc)})
     server=ThreadingHTTPServer(('0.0.0.0',int(os.environ.get('PORT','10000'))),Handler)
-    print('Quantum Sniper Pro: paper service started',flush=True)
+    print('Quantum Sniper Pro V'+VERSION+' dashboard started · paper execution + live account monitoring · real orders disabled',flush=True)
     server.serve_forever()
 if __name__=='__main__': main()

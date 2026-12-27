@@ -77,12 +77,12 @@ class Engine:
         self.gross_win+=max(result,0); self.gross_loss+=max(-result,0); self.duration_sum+=max(0,t-p['opened'])
         self.costs+=self.settings.lot*(self.settings.commission+self.settings.contract*(2*self.settings.slippage+(p.get('entry_spread',0)+(ask-bid))/2))
         self.peak=max(self.peak,self.total); self.drawdown=max(self.drawdown,self.peak-self.total)
-        self.history.appendleft({**p,'duration':round(t-p['opened'],3),'net':round(result,4),'reason':reason})
+        self.history.appendleft({**p,'duration':round(t-p['opened'],3),'net':round(result,4),'reason':reason,'exit_price':(bid-self.settings.slippage) if p['side']=='buy' else (ask+self.settings.slippage),'exit_time':time.time()})
         self.positions.remove(p); self.last_close=t
     def open(self,side,bid,ask,t,n):
         for _ in range(n):
             self.id+=1
-            self.positions.append({'id':self.id,'side':side,'entry':ask+self.settings.slippage if side=='buy' else bid-self.settings.slippage,'opened':t,'lot':self.settings.lot,'entry_spread':ask-bid})
+            self.positions.append({'id':self.id,'side':side,'entry':ask+self.settings.slippage if side=='buy' else bid-self.settings.slippage,'opened':t,'entry_time':time.time(),'lot':self.settings.lot,'entry_spread':ask-bid})
         self.last_entry=t; self.event(f'Paper {side.upper()} × {n}')
     def tick(self,bid,ask,t=None):
         t=time.monotonic() if t is None else t
