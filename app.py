@@ -70,7 +70,7 @@ def select_symbol(engine,symbol):
 def safe_number(value):
     return value if isinstance(value,(int,float)) and not isinstance(value,bool) and math.isfinite(value) else None
 
-def read_preflight(token,account_id,region,symbol):
+def read_preflight(token,account_id,region,symbol,identity=None):
     a=read_endpoint(token,account_id,region,'/account-information')
     p=read_market(token,account_id,region,'/'+quote(symbol,safe='')+'/specification')
     if not isinstance(a,dict) or not isinstance(p,dict) or p.get('symbol')!=symbol:
@@ -79,30 +79,60 @@ def read_preflight(token,account_id,region,symbol):
     info={k:safe_number(a.get(k)) for k in ('balance','equity','margin','freeMargin','leverage')}
     info['currency']=a.get('currency') if a.get('currency') in ('GBP','USD','EUR','AUD','CAD','CHF','JPY','NZD','SGD','HKD','ZAR') else None
     info['tradeAllowed']=a.get('tradeAllowed') is True
+    info['investorMode']=a.get('investorMode') if isinstance(a.get('investorMode'),bool) else None
+    info['server']=str(a.get('server') or (identity or {}).get('server') or '')[:120]
+    info['login_suffix']=(identity or {}).get('login_suffix')
+    info['region']=region
     info['type']=a.get('type') if a.get('type') in ('ACCOUNT_TRADE_MODE_REAL','ACCOUNT_TRADE_MODE_DEMO','ACCOUNT_TRADE_MODE_CONTEST') else None
     spec={k:safe_number(p.get(k)) for k in ('minVolume','maxVolume','volumeStep','contractSize','tickSize')}
     spec['symbol']=symbol
-    return {'account':info,'spec':spec,'checked_at':time.time()}
+    # Optional real open-position summary; never confuse it with paper positions.
+    positions=None
+    try:
+        rows=read_endpoint(token,account_id,region,'/positions')
+        if isinstance(rows,list):
+            positions=[]
+            for row in rows:
+                if not isinstance(row,dict): continue
+                positions.append({'symbol':str(row.get('symbol',''))[:80],
+                    'side':{'POSITION_TYPE_BUY':'BUY','POSITION_TYPE_SELL':'SELL'}.get(row.get('type'),'—'),
+                    'volume':safe_number(row.get('volume')),'price':safe_number(row.get('openPrice')),
+                    'profit':safe_number(row.get('profit'))})
+    except Exception: pass
+    return {'account':info,'spec':spec,'positions':positions,'checked_at':time.time()}
 
 def schedule_preflight(engine,token,account_id):
     with engine.lock:
         if engine.preflight_busy: raise ValueError('Broker check already in progress')
         if not engine.region: raise ValueError('Wait for broker account lookup')
         region,symbol,revision=engine.region,engine.symbol,engine.revision
+        identity=engine.account_identity.copy()
         engine.preflight_busy=True
+        engine.last_account_check=time.monotonic()
         engine.preflight_status='Reading broker account and symbol details'
     def run():
         try:
-            data=read_preflight(token,account_id,region,symbol)
+            data=read_preflight(token,account_id,region,symbol,identity)
             with engine.lock:
                 if engine.symbol==symbol and engine.revision==revision:
                     engine.preflight=data
-                    engine.preflight_status='Broker data received; real order execution remains locked'
+                    a=data['account']
+                    if a['balance'] is None or a['equity'] is None or a['freeMargin'] is None:
+                        engine.preflight_status='Broker returned incomplete funds data; verify MT5 account'
+                    elif a['balance']<=0 or a['equity']<=0 or a['freeMargin']<=0:
+                        engine.preflight_status='Broker reports zero or negative available funds; verify the MT5 login and balance'
+                    elif a['investorMode'] or not a['tradeAllowed']:
+                        engine.preflight_status='Broker trade permission not confirmed; verify account access'
+                    else:
+                        engine.preflight_status='Broker funds received; live execution is not implemented'
                     if not engine.plan_currency or engine.plan_currency!=data['account']['currency']:
                         engine.plan_currency=data['account']['currency']
                         engine.live_plan={'lot':.01,'loss_limit':20 if engine.plan_currency=='GBP' else None,'max_positions':1}
         except Exception as exc:
-            with engine.lock: engine.preflight_status='Read-only check failed: '+type(exc).__name__+((' HTTP '+str(exc.code)) if isinstance(exc,HTTPError) else '')
+            with engine.lock:
+                if engine.revision==revision:
+                    engine.preflight=None
+                    engine.preflight_status='Read-only check failed: '+type(exc).__name__+((' HTTP '+str(exc.code)) if isinstance(exc,HTTPError) else '')
         finally:
             with engine.lock: engine.preflight_busy=False
     threading.Thread(target=run,daemon=True).start()
@@ -226,7 +256,10 @@ async def feed(engine,token,account_id,symbol,revision):
         status(engine,'Waiting for broker connection')
         await account.wait_connected()
         region=account.region
-        with engine.lock: engine.region=region
+        with engine.lock:
+            engine.region=region
+            login=str(getattr(account,'login','') or '')
+            engine.account_identity={'login_suffix':login[-4:] if login.isdigit() else None,'server':str(getattr(account,'server','') or '')[:120]}
         try:
             if time.monotonic()-engine.catalog_updated>300 or not engine.broker_symbols:
                 directory=await asyncio.to_thread(read_symbols,token,account_id,region)
@@ -294,6 +327,17 @@ def test_feed(engine):
         mid+=(.085 if (i//32)%2==0 else -.085)+rng.gauss(0,.055)
         spread=.1+rng.random()*.04; engine.tick(mid-spread/2,mid+spread/2); i+=1; time.sleep(.15)
 
+def account_monitor(engine,token,account):
+    while True:
+        time.sleep(2)
+        with engine.lock:
+            due=engine.trading_mode=='live_setup' and engine.region and not engine.preflight_busy and (not engine.preflight or time.time()-engine.preflight['checked_at']>=60)
+            # Avoid rapid retries after a failure.
+            due=due and time.monotonic()-getattr(engine,'last_account_check',-1e9)>=60
+        if due:
+            try: schedule_preflight(engine,token,account)
+            except ValueError: pass
+
 def main():
     password=os.environ.get('APP_PASSWORD','')
     if len(password)<16: raise SystemExit('Set APP_PASSWORD (16+ characters) before starting.')
@@ -304,10 +348,11 @@ def main():
     engine=Engine('SYNTHETIC' if synthetic else 'METAAPI PAPER'); engine.symbol=symbol
     engine.paper_symbol=symbol if symbol=='XAUUSD' else None
     engine.revision=0; engine.broker_symbols=[]; engine.catalog_status='Awaiting broker directory'; engine.catalog_updated=-1e12
-    engine.trading_mode='paper'; engine.region=None; engine.preflight=None; engine.preflight_status='Not checked'; engine.preflight_busy=False; engine.plan_currency=None
+    engine.trading_mode='paper'; engine.region=None; engine.account_identity={}; engine.preflight=None; engine.preflight_status='Not checked'; engine.preflight_busy=False; engine.plan_currency=None
     engine.live_plan={'lot':.01,'loss_limit':None,'max_positions':1}
     threading.Thread(target=test_feed if synthetic else live_worker,args=(engine,) if synthetic else (engine,token,account,symbol),daemon=True).start()
     threading.Thread(target=watchdog,args=(engine,),daemon=True).start()
+    if not synthetic: threading.Thread(target=account_monitor,args=(engine,token,account),daemon=True).start()
     expected=('Basic '+base64.b64encode(('owner:'+password).encode()).decode()).encode()
     static={'/manifest.json':('manifest.json','application/manifest+json'),'/sw.js':('sw.js','text/javascript'),'/icon-192.png':('icon-192.png','image/png'),'/icon-512.png':('icon-512.png','image/png')}
     class Handler(BaseHTTPRequestHandler):
@@ -344,14 +389,20 @@ def main():
                 obj=json.loads(self.rfile.read(n))
                 if self.path=='/command':
                     with engine.lock:
-                        if obj['action']=='start' and engine.trading_mode!='paper':
+                        if engine.trading_mode!='paper':
                             raise ValueError('Live order execution is locked; no real orders can be sent')
                         if obj['action']=='start' and (engine.source not in ('SYNTHETIC','METAAPI PAPER') or engine.symbol!=engine.paper_symbol):
                             raise ValueError('Start unavailable until streaming is ready; REST is monitoring only')
                         engine.command(obj['action'])
                 elif self.path=='/settings': engine.configure(obj)
-                elif self.path=='/symbol': select_symbol(engine,obj['symbol'])
-                elif self.path=='/mode': set_trading_mode(engine,obj['mode'])
+                elif self.path=='/symbol':
+                    select_symbol(engine,obj['symbol'])
+                    if engine.trading_mode=='live_setup' and not synthetic and engine.region and not engine.preflight_busy:
+                        schedule_preflight(engine,token,account)
+                elif self.path=='/mode':
+                    set_trading_mode(engine,obj['mode'])
+                    if obj['mode']=='live_setup' and not synthetic and engine.region and not engine.preflight_busy:
+                        schedule_preflight(engine,token,account)
                 elif self.path=='/preflight':
                     if engine.trading_mode!='live_setup': raise ValueError('Select Live setup first')
                     if synthetic: raise ValueError('Broker checks unavailable in synthetic mode')
