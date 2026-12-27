@@ -1,5 +1,5 @@
 """Single-process authenticated mobile PAPER trading service."""
-import asyncio, base64, hmac, json, os, random, threading, time
+import asyncio, base64, hmac, json, os, random, threading, time, inspect, traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -8,7 +8,29 @@ from engine import Engine
 ROOT=Path(__file__).resolve().parent
 MAX_AGE=5
 
+# Diagnostics never include tokens, account details, exception values, or HTTP bodies.
+SAFE_KEYS = frozenset(('region','regions','id','_id','state','connectionStatus','accountId',
+    'type','name','symbol','bid','ask','time','brokerTime','accessToken','accessRules',
+    'applications','roles','resources','domain','hostname','url','token','instances',
+    'instanceIndex','replicas','accountReplicas','version','status','code','message',
+    'login','server','platform','reliability','magic','metastatsApiEnabled'))
+
+def diagnostic(exc):
+    detail=type(exc).__name__
+    if isinstance(exc,KeyError) and exc.args:
+        key=exc.args[0]
+        detail+='; missing field: '+(key if isinstance(key,str) and key in SAFE_KEYS else '[unlisted field]')
+    if isinstance(exc,ModuleNotFoundError) and exc.name and all(c.isalnum() or c in '._' for c in exc.name):
+        detail+=': '+exc.name
+    trace=' > '.join(f'{Path(f.filename).name}:{f.lineno}:{f.name}' for f in traceback.extract_tb(exc.__traceback__))
+    return detail,trace
+
+def stage(engine, label):
+    with engine.lock: engine.connection_stage=label
+    print('MetaApi stage: '+label,flush=True)
+
 async def feed(engine, token, account_id, symbol):
+    stage(engine,'SDK import')
     from metaapi_cloud_sdk import MetaApi, SynchronizationListener
     class Listener(SynchronizationListener):
         async def on_symbol_price_updated(self, instance_index, price):
@@ -19,28 +41,46 @@ async def feed(engine, token, account_id, symbol):
                 if not isinstance(stamp,datetime) or abs(time.time()-stamp.timestamp())>MAX_AGE: return
                 engine.tick(float(price['bid']),float(price['ask']))
             except (ValueError,KeyError,TypeError): return
+    stage(engine,'SDK initialization')
     api=MetaApi(token); connection=None
     try:
+        stage(engine,'Account lookup')
         account=await api.metatrader_account_api.get_account(account_id)
+        stage(engine,'Account state check')
         if account.state!='DEPLOYED':
             with engine.lock: engine.feed='MetaApi account not deployed; deploy it in MetaApi dashboard'
             await asyncio.sleep(25)
             return
         with engine.lock: engine.feed='Waiting for MetaApi broker connection'
+        stage(engine,'Wait for broker connection')
         await account.wait_connected()
         with engine.lock: engine.feed='Broker connected; synchronizing market data'
+        stage(engine,'Create streaming connection')
         connection=account.get_streaming_connection()
+        stage(engine,'Register quote listener')
         connection.add_synchronization_listener(Listener())
+        stage(engine,'Streaming connect')
         await connection.connect()
+        stage(engine,'Streaming synchronization')
         await connection.wait_synchronized()
+        stage(engine,'Subscribe to quotes')
         await connection.subscribe_to_market_data(symbol,[{'type':'quotes'}])
         with engine.lock: engine.feed='Subscribed to '+symbol+'; waiting for fresh quotes'
+        stage(engine,'Quote subscription ready')
         while True: await asyncio.sleep(1)
     finally:
-        if connection: await connection.close()
-        import inspect
-        result=api.close()
-        if inspect.isawaitable(result): await result
+        # Cleanup must not hide the initial error.
+        if connection:
+            try: await connection.close()
+            except Exception as exc:
+                detail,trace=diagnostic(exc)
+                print('MetaApi cleanup (connection): '+detail+' | '+trace,flush=True)
+        try:
+            result=api.close()
+            if inspect.isawaitable(result): await result
+        except Exception as exc:
+            detail,trace=diagnostic(exc)
+            print('MetaApi cleanup (SDK): '+detail+' | '+trace,flush=True)
 
 def live_worker(engine,token,account_id,symbol):
     while True:
@@ -48,11 +88,10 @@ def live_worker(engine,token,account_id,symbol):
         except Exception as exc:
             with engine.lock:
                 engine.mode='paused'
-                detail=type(exc).__name__
-                if isinstance(exc,ModuleNotFoundError) and exc.name and all(c.isalnum() or c in '._' for c in exc.name):
-                    detail+=': '+exc.name
-                engine.feed='Connection interrupted ('+detail+'); retrying'
-                print('MetaApi connection: '+detail,flush=True)
+                detail,trace=diagnostic(exc)
+                location=getattr(engine,'connection_stage','Unknown stage')
+                engine.feed='Connection interrupted at '+location+' ('+detail+'); retrying'
+                print('MetaApi connection: '+location+' | '+detail+' | '+trace,flush=True)
                 engine.event('Feed interruption; new entries paused.')
         time.sleep(20)
 
