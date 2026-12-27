@@ -9,8 +9,7 @@ ROOT=Path(__file__).resolve().parent
 MAX_AGE=5
 
 async def feed(engine, token, account_id, symbol):
-    from metaapi_cloud_sdk import MetaApi
-    from metaapi_cloud_sdk.clients.metaApi.synchronizationListener import SynchronizationListener
+    from metaapi_cloud_sdk import MetaApi, SynchronizationListener
     class Listener(SynchronizationListener):
         async def on_symbol_price_updated(self, instance_index, price):
             if price.get('symbol')!=symbol: return
@@ -23,8 +22,13 @@ async def feed(engine, token, account_id, symbol):
     api=MetaApi(token); connection=None
     try:
         account=await api.metatrader_account_api.get_account(account_id)
-        if account.state!='DEPLOYED': raise RuntimeError('Account not deployed')
+        if account.state!='DEPLOYED':
+            with engine.lock: engine.feed='MetaApi account not deployed; deploy it in MetaApi dashboard'
+            await asyncio.sleep(25)
+            return
+        with engine.lock: engine.feed='Waiting for MetaApi broker connection'
         await account.wait_connected()
+        with engine.lock: engine.feed='Broker connected; synchronizing market data'
         connection=account.get_streaming_connection()
         connection.add_synchronization_listener(Listener())
         await connection.connect()
@@ -34,7 +38,9 @@ async def feed(engine, token, account_id, symbol):
         while True: await asyncio.sleep(1)
     finally:
         if connection: await connection.close()
-        api.close()
+        import inspect
+        result=api.close()
+        if inspect.isawaitable(result): await result
 
 def live_worker(engine,token,account_id,symbol):
     while True:
@@ -42,7 +48,11 @@ def live_worker(engine,token,account_id,symbol):
         except Exception as exc:
             with engine.lock:
                 engine.mode='paused'
-                engine.feed='Connection interrupted ('+type(exc).__name__+'); retrying'
+                detail=type(exc).__name__
+                if isinstance(exc,ModuleNotFoundError) and exc.name and all(c.isalnum() or c in '._' for c in exc.name):
+                    detail+=': '+exc.name
+                engine.feed='Connection interrupted ('+detail+'); retrying'
+                print('MetaApi connection: '+detail,flush=True)
                 engine.event('Feed interruption; new entries paused.')
         time.sleep(20)
 
@@ -66,7 +76,7 @@ def main():
     symbol=os.environ.get('METAAPI_SYMBOL','XAUUSD')
     synthetic=os.environ.get('SYNTHETIC_TEST')=='1'
     if not synthetic and not (token and account): raise SystemExit('Set MetaApi credentials, or SYNTHETIC_TEST=1 for UI testing.')
-    engine=Engine('SYNTHETIC' if synthetic else 'METAAPI PAPER')
+    engine=Engine('SYNTHETIC' if synthetic else 'METAAPI PAPER'); engine.symbol=symbol
     threading.Thread(target=test_feed if synthetic else live_worker,args=(engine,) if synthetic else (engine,token,account,symbol),daemon=True).start()
     threading.Thread(target=watchdog,args=(engine,),daemon=True).start()
     expected=('Basic '+base64.b64encode(('owner:'+password).encode()).decode()).encode()
